@@ -1,0 +1,38 @@
+name: Daily sync
+
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fieldnotes-daily-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build and run the Docker job
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          OPENAI_VECTOR_STORE_ID: ${{ vars.OPENAI_VECTOR_STORE_ID }}
+        shell: bash
+        run: |
+          set -o pipefail
+          docker build -t fieldnotes-sync .
+          docker run --rm -e API_KEY -e OPENAI_VECTOR_STORE_ID fieldnotes-sync 2>&1 | tee sync.log
+      - name: Upload run log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sync-log
+          path: sync.log
+          if-no-files-found: ignore
