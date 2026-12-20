@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import re
 from pathlib import Path
@@ -13,6 +14,25 @@ from google.genai.interactions import FileCitation, Interaction
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 ARTICLE_BASE = "https://support.optisigns.com/hc/en-us/articles/"
 ABSTENTION = "I couldn't verify an answer in the uploaded support articles."
+ANSWER_FORMAT = {
+    "type": "text",
+    "mime_type": "application/json",
+    "schema": {
+        "type": "object",
+        "properties": {
+            "answer": {
+                "type": ["string", "null"],
+                "description": (
+                    "The concise answer in Markdown, only if the retrieved support articles "
+                    "directly answer the question about the requested feature or workflow. If "
+                    "the articles only describe related features or lack the requested information, "
+                    "return null. Do not list alternatives or speculate in that case."
+                ),
+            },
+        },
+        "required": ["answer"],
+    },
+}
 
 
 def _article_url(annotation: FileCitation) -> str | None:
@@ -46,8 +66,16 @@ def format_answer(interaction: Interaction) -> str:
                 if url:
                     sources[url] = None
 
-    text = "\n".join(text_blocks)
-    answer = "\n".join(line for line in text.splitlines() if "article url:" not in line.casefold()).strip()
+    try:
+        payload = json.loads("\n".join(text_blocks))
+    except json.JSONDecodeError:
+        return ABSTENTION
+    text = payload.get("answer") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        return ABSTENTION
+
+    # Gemini can put its written citations on the same line as the answer.
+    answer = re.sub(r"(?i)[ \t]*(?:\*\*)?article url:.*", "", text).strip()
     if not answer or not sources:
         return ABSTENTION
 
@@ -68,17 +96,24 @@ def main() -> int:
         parser.error("set GEMINI_FILE_SEARCH_STORE to the resource name from main.py --create-store")
 
     instructions = Path(__file__).with_name("system-prompt.txt").read_text(encoding="utf-8")
+    # Keep the SDK retry budget below the evaluator's 90-second process timeout.
+    http_options = types.HttpOptions(
+        api_version="v1beta",
+        timeout=30_000,
+        retry_options=types.HttpRetryOptions(attempts=2, initial_delay=1.0, max_delay=2.0),
+    )
     try:
         with genai.Client(
             api_key=api_key,
             vertexai=False,
-            http_options=types.HttpOptions(api_version="v1beta", timeout=30_000),
+            http_options=http_options,
         ) as client:
             interaction = client.interactions.create(
                 model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
                 system_instruction=instructions,
                 input=args.question,
                 tools=[{"type": "file_search", "file_search_store_names": [store_name]}],
+                response_format=ANSWER_FORMAT,
                 store=False,
                 extra_headers={"Api-Revision": "2026-05-20"},
             )

@@ -10,4 +10,6 @@ RUN python -m pip install --no-cache-dir -r requirements.txt \
 
 COPY main.py zendesk_source.py vector_store.py ./
 USER 10001:10001
+ARG GEMINI_FILE_SEARCH_STORE
+ENV GEMINI_FILE_SEARCH_STORE=${GEMINI_FILE_SEARCH_STORE}
 ENTRYPOINT ["python", "main.py"]
