@@ -1,25 +1,28 @@
-"""Index Zendesk articles and reconcile their versions in an OpenAI vector store."""
+"""Index Zendesk articles and reconcile their versions in Gemini File Search."""
 
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
+from io import BytesIO
 import logging
 from math import ceil
 from time import monotonic, sleep
 
-from openai import NotFoundError, OpenAI
-from openai.types.vector_stores import VectorStoreFile
-import tiktoken
+from google import genai
+from google.genai import errors, types
 
 from zendesk_source import Article
 
 
 LOGGER = logging.getLogger(__name__)
 MANAGED_BY = "fieldnotes-sync"
-CHUNK_SIZE = 800
-CHUNK_OVERLAP = 400
+CHUNK_SIZE = 200
+CHUNK_OVERLAP = 20
 INDEX_TIMEOUT_SECONDS = 120
+ACTIVE = types.DocumentState.STATE_ACTIVE
+PENDING = types.DocumentState.STATE_PENDING
+FAILED = types.DocumentState.STATE_FAILED
 
 
 @dataclass(frozen=True)
@@ -31,13 +34,13 @@ class SyncResult:
     estimated_embedded_chunks: int
 
 
-def sync_articles(client: OpenAI, vector_store_id: str, articles: Sequence[Article]) -> SyncResult:
-    store_files = client.vector_stores.files
-    stored_by_article: dict[str, list[VectorStoreFile]] = defaultdict(list)
-    for stored in store_files.list(vector_store_id, limit=100):
-        attributes = stored.attributes or {}
-        article_id = attributes.get("article_id")
-        if attributes.get("managed_by") == MANAGED_BY and isinstance(article_id, str):
+def sync_articles(client: genai.Client, store_name: str, articles: Sequence[Article]) -> SyncResult:
+    documents = client.file_search_stores.documents
+    stored_by_article: dict[str, list[types.Document]] = defaultdict(list)
+    for stored in documents.list(parent=store_name):
+        metadata = _document_metadata(stored)
+        article_id = metadata.get("article_id")
+        if stored.name and article_id and metadata.get("managed_by") == MANAGED_BY:
             stored_by_article[article_id].append(stored)
 
     added = updated = skipped = estimated_chunks = 0
@@ -47,18 +50,18 @@ def sync_articles(client: OpenAI, vector_store_id: str, articles: Sequence[Artic
         previous = stored_by_article[article.id]
         matching = [
             stored for stored in previous
-            if (stored.attributes or {}).get("content_sha256") == digest
+            if _document_metadata(stored).get("content_sha256") == digest
         ]
-        ready = next((stored for stored in matching if stored.status == "completed"), None)
+        ready = next((stored for stored in matching if stored.state == ACTIVE), None)
 
         if ready is None:
             chunks = _estimate_chunks(article.markdown)
-            pending = next((stored for stored in matching if stored.status == "in_progress"), None)
-            if pending is not None:
-                ready = _wait_for_index(client, vector_store_id, pending)
-            if ready is None or ready.status != "completed":
-                ready = _index_article(client, vector_store_id, article, markdown, digest)
-            if any(stored.status == "completed" for stored in previous):
+            pending = next((stored for stored in matching if stored.state == PENDING), None)
+            if pending is not None and pending.name is not None:
+                ready = _wait_for_document(client, pending.name)
+            if ready is None or ready.state != ACTIVE:
+                ready = _index_article(client, store_name, article, markdown, digest)
+            if any(stored.state == ACTIVE for stored in previous):
                 updated += 1
             else:
                 added += 1
@@ -67,66 +70,106 @@ def sync_articles(client: OpenAI, vector_store_id: str, articles: Sequence[Artic
         else:
             skipped += 1
 
-        # Remove old associations only after the current version is searchable.
+        # Keep the current version available until its replacement is searchable.
         for stored in previous:
-            if stored.id == ready.id or stored.status == "in_progress":
+            if not stored.name or stored.name == ready.name or stored.state not in (ACTIVE, FAILED):
                 continue
             try:
-                store_files.delete(stored.id, vector_store_id=vector_store_id)
-            except NotFoundError:
-                pass  # Another run already removed this association.
+                documents.delete(name=stored.name, config={"force": True})
+            except errors.ClientError as exc:
+                if exc.code != 404:
+                    raise
 
     return SyncResult(added, updated, skipped, added + updated, estimated_chunks)
 
 
+def _document_metadata(document: types.Document) -> dict[str, str]:
+    return {
+        item.key: item.string_value
+        for item in document.custom_metadata or []
+        if item.key is not None and item.string_value is not None
+    }
+
+
 def _index_article(
-    client: OpenAI, vector_store_id: str, article: Article, markdown: bytes, digest: str
-) -> VectorStoreFile:
-    uploaded = client.files.create(
-        purpose="user_data",
-        file=(f"{article.slug}.md", markdown, "text/markdown"),
-    )
-    attributes = {
+    client: genai.Client, store_name: str, article: Article, markdown: bytes, digest: str
+) -> types.Document:
+    metadata = {
         "managed_by": MANAGED_BY,
         "article_id": article.id,
         "content_sha256": digest,
+        "article_url": article.url,
     }
-    if len(article.url) <= 512:
-        attributes["article_url"] = article.url
-
-    attached = client.vector_stores.files.create(
-        vector_store_id,
-        file_id=uploaded.id,
-        attributes=attributes,
-        chunking_strategy={
-            "type": "static",
-            "static": {
-                "max_chunk_size_tokens": CHUNK_SIZE,
-                "chunk_overlap_tokens": CHUNK_OVERLAP,
+    with BytesIO(markdown) as contents:
+        operation = client.file_search_stores.upload_to_file_search_store(
+            file_search_store_name=store_name,
+            file=contents,
+            config={
+                "display_name": f"{article.slug}.md",
+                "mime_type": "text/plain",
+                "custom_metadata": [
+                    {"key": key, "string_value": value} for key, value in metadata.items()
+                ],
+                "chunking_config": {
+                    "white_space_config": {
+                        "max_tokens_per_chunk": CHUNK_SIZE,
+                        "max_overlap_tokens": CHUNK_OVERLAP,
+                    },
+                },
             },
-        },
-    )
-    indexed = _wait_for_index(client, vector_store_id, attached)
-    if indexed.status != "completed":
-        reason = indexed.last_error.message if indexed.last_error else indexed.status
-        raise RuntimeError(f"Indexing article {article.id} failed: {reason}")
+        )
+
+    deadline = monotonic() + INDEX_TIMEOUT_SECONDS
+    while not operation.done and not operation.error:
+        if operation.response and operation.response.document_name:
+            # The upload may identify the document before setting done.
+            break
+        if not operation.name:
+            raise RuntimeError(f"Gemini did not return an operation name for article {article.id}")
+        _wait_for_index(deadline, operation.name)
+        operation = client.operations.get(operation)
+    if operation.error:
+        message = operation.error.get("message", operation.error)
+        raise RuntimeError(f"Indexing article {article.id} failed: {message}")
+
+    document_name = operation.response.document_name if operation.response else None
+    if not document_name:
+        raise RuntimeError(f"Gemini did not return a document name for article {article.id}")
+    prefix = f"{store_name}/documents/"
+    if "/" not in document_name:
+        document_name = f"{prefix}{document_name}"
+    if not document_name.startswith(prefix):
+        raise RuntimeError(f"Gemini returned a document outside the configured store: {document_name}")
+
+    indexed = _wait_for_document(client, document_name)
+    if indexed.state != ACTIVE:
+        raise RuntimeError(f"Indexing article {article.id} failed: {indexed.state}")
     return indexed
 
 
-def _wait_for_index(
-    client: OpenAI, vector_store_id: str, stored: VectorStoreFile
-) -> VectorStoreFile:
+def _wait_for_document(client: genai.Client, name: str) -> types.Document:
     deadline = monotonic() + INDEX_TIMEOUT_SECONDS
-    while stored.status == "in_progress":
-        if monotonic() >= deadline:
-            raise TimeoutError(f"OpenAI is still indexing {stored.id} after {INDEX_TIMEOUT_SECONDS}s")
-        sleep(1)
-        stored = client.vector_stores.files.retrieve(stored.id, vector_store_id=vector_store_id)
-    return stored
+    while True:
+        try:
+            document = client.file_search_stores.documents.get(name=name)
+            if document.state in (ACTIVE, FAILED):
+                return document
+        except errors.ClientError as exc:
+            if exc.code != 404:
+                raise
+        _wait_for_index(deadline, name)
+
+
+def _wait_for_index(deadline: float, resource_name: str) -> None:
+    if monotonic() >= deadline:
+        raise TimeoutError(
+            f"Gemini indexing did not complete for {resource_name} within {INDEX_TIMEOUT_SECONDS}s"
+        )
+    sleep(2)
 
 
 def _estimate_chunks(markdown: str) -> int:
-    # The API exposes the indexing status, but no exact embedding count per file.
-    tokens = len(tiktoken.get_encoding("cl100k_base").encode_ordinary(markdown))
+    # File Search exposes document state only. Estimate from whitespace-delimited text.
+    tokens = len(markdown.split())
     stride = CHUNK_SIZE - CHUNK_OVERLAP
     return 1 + ceil(max(0, tokens - CHUNK_SIZE) / stride)

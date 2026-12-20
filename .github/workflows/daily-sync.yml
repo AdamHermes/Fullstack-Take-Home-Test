@@ -22,13 +22,13 @@ jobs:
           persist-credentials: false
       - name: Build and run the Docker job
         env:
-          API_KEY: ${{ secrets.API_KEY }}
-          OPENAI_VECTOR_STORE_ID: ${{ vars.OPENAI_VECTOR_STORE_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_FILE_SEARCH_STORE: ${{ vars.GEMINI_FILE_SEARCH_STORE }}
         shell: bash
         run: |
           set -o pipefail
           docker build -t fieldnotes-sync .
-          docker run --rm -e API_KEY -e OPENAI_VECTOR_STORE_ID fieldnotes-sync 2>&1 | tee sync.log
+          docker run --rm -e GEMINI_API_KEY -e GEMINI_FILE_SEARCH_STORE fieldnotes-sync 2>&1 | tee sync.log
       - name: Upload run log
         if: always()
         uses: actions/upload-artifact@v7

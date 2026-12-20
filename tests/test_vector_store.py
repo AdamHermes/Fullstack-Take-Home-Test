@@ -2,66 +2,59 @@ from collections import deque
 from hashlib import sha256
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-import httpx
-from openai import OpenAI
+import httpx2 as httpx
+from google import genai
+from google.genai import types
 
 from vector_store import MANAGED_BY, SyncResult, sync_articles
 from zendesk_source import Article
 
 
-STORE_PATH = "/v1/vector_stores/vs_test/files"
+STORE_NAME = "fileSearchStores/test-store"
+DOCUMENTS = f"/v1beta/{STORE_NAME}/documents"
+START_UPLOAD = f"/upload/v1beta/{STORE_NAME}:uploadToFileSearchStore"
+RESUME_UPLOAD = "/upload-session"
+OPERATION = f"{STORE_NAME}/upload/operations/index-test"
 
 
 def make_article(article_id, markdown="Sample article"):
     return Article(
         id=article_id,
-        slug=f"sample-{article_id}",
+        slug=f"{article_id}-sample",
         url=f"https://support.example.com/hc/en-us/articles/{article_id}",
         title="Sample",
         markdown=markdown,
     )
 
 
-def stored_article(article, file_id, status="completed", managed_by=MANAGED_BY):
+def stored_article(article, document_id, state="STATE_ACTIVE", managed_by=MANAGED_BY):
+    metadata = {
+        "managed_by": managed_by,
+        "article_id": article.id,
+        "content_sha256": sha256(article.markdown.encode()).hexdigest(),
+    }
     return {
-        "id": file_id,
-        "object": "vector_store.file",
-        "vector_store_id": "vs_test",
-        "created_at": 1,
-        "usage_bytes": 100,
-        "status": status,
-        "last_error": (
-            {"code": "invalid_file", "message": "Invalid file"} if status == "failed" else None
+        "name": f"{STORE_NAME}/documents/{document_id}",
+        "state": state,
+        "customMetadata": [{"key": key, "stringValue": value} for key, value in metadata.items()],
+    }
+
+
+def upload_replies(operation_result):
+    return (
+        (
+            "POST", START_UPLOAD, {},
+            {"x-goog-upload-url": f"https://upload.example.com{RESUME_UPLOAD}"},
         ),
-        "attributes": {
-            "managed_by": managed_by,
-            "article_id": article.id,
-            "content_sha256": sha256(article.markdown.encode()).hexdigest(),
-        },
-    }
-
-
-def stored_page(*articles):
-    return {"object": "list", "data": list(articles), "has_more": False}
-
-
-def uploaded_file(file_id):
-    return {
-        "id": file_id,
-        "object": "file",
-        "created_at": 1,
-        "bytes": 100,
-        "filename": "sample.md",
-        "purpose": "user_data",
-        "status": "processed",
-    }
+        ("POST", RESUME_UPLOAD, operation_result, {"x-goog-upload-status": "final"}),
+    )
 
 
 class VectorStoreTests(unittest.TestCase):
     def connect(self, *replies):
-        """Use the actual SDK and serve its HTTP requests from ordered fixtures."""
+        """Use the real SDK without incurring any network calls."""
         remaining = deque(replies)
         requests = []
 
@@ -69,80 +62,87 @@ class VectorStoreTests(unittest.TestCase):
             request.read()
             requests.append(request)
             self.assertTrue(remaining, f"Unexpected {request.method} {request.url.path}")
-            method, path, payload = remaining.popleft()
+            (method, path, payload, *headers) = remaining.popleft()
             self.assertEqual((request.method, request.url.path), (method, path))
-            return httpx.Response(200, json=payload)
+            return httpx.Response(200, json=payload, headers=headers[0] if headers else {})
 
-        encoder = Mock()
-        encoder.encode_ordinary.side_effect = str.split
-        self.enterContext(patch("vector_store.tiktoken.get_encoding", return_value=encoder))
         self.enterContext(patch("vector_store.sleep"))
-        client = self.enterContext(
-            OpenAI(
-                api_key="test-key",
-                base_url="https://openai.test/v1",
-                http_client=httpx.Client(transport=httpx.MockTransport(dispatch)),
-            )
-        )
+        client = self.enterContext(genai.Client(
+            api_key="test-key",
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                httpx_client=httpx.Client(transport=httpx.MockTransport(dispatch)),
+            ),
+        ))
         self.addCleanup(self.assertFalse, remaining)
         return client, requests
 
     def test_adds_updates_and_skips(self):
         same, old, new = (make_article(number) for number in ("1", "2", "3"))
-        edited = make_article("2", markdown="word " * 801)
-        deleted = {"id": "old", "object": "vector_store.file.deleted", "deleted": True}
+        edited = make_article("2", markdown="word " * 201)
         client, requests = self.connect(
             (
-                "GET",
-                STORE_PATH,
-                stored_page(
-                    stored_article(same, "same"),
-                    stored_article(old, "old"),
-                    stored_article(old, "external", managed_by="someone-else"),
-                ),
+                "GET", DOCUMENTS,
+                {"documents": [stored_article(same, "same")], "nextPageToken": "page-2"},
             ),
-            ("POST", "/v1/files", uploaded_file("replacement")),
-            ("POST", STORE_PATH, stored_article(edited, "replacement", "in_progress")),
-            ("GET", f"{STORE_PATH}/replacement", stored_article(edited, "replacement")),
-            ("DELETE", f"{STORE_PATH}/old", deleted),
-            ("POST", "/v1/files", uploaded_file("new")),
-            ("POST", STORE_PATH, stored_article(new, "new")),
+            ("GET", DOCUMENTS, {"documents": [
+                stored_article(same, "duplicate"),
+                stored_article(old, "old"),
+                stored_article(old, "external", managed_by="someone-else"),
+            ]}),
+            ("DELETE", f"{DOCUMENTS}/duplicate", {}),
+            *upload_replies({"name": OPERATION}),
+            ("GET", f"/v1beta/{OPERATION}", {
+                "done": True,
+                "response": {"documentName": f"{STORE_NAME}/documents/replacement"},
+            }),
+            ("GET", f"{DOCUMENTS}/replacement", stored_article(edited, "replacement", "STATE_PENDING")),
+            ("GET", f"{DOCUMENTS}/replacement", stored_article(edited, "replacement")),
+            ("DELETE", f"{DOCUMENTS}/old", {}),
+            *upload_replies({"response": {"documentName": "new"}}),
+            ("GET", f"{DOCUMENTS}/new", stored_article(new, "new")),
         )
 
-        result = sync_articles(client, "vs_test", [same, edited, new])
+        result = sync_articles(client, STORE_NAME, [same, edited, new])
 
         self.assertEqual(result, SyncResult(1, 1, 1, 2, 3))
-        attach = json.loads(requests[2].content)
-        self.assertEqual(attach["attributes"]["article_url"], edited.url)
-        self.assertEqual(attach["attributes"]["content_sha256"], sha256(edited.markdown.encode()).hexdigest())
-        self.assertEqual(attach["chunking_strategy"]["static"], {
-            "max_chunk_size_tokens": 800,
-            "chunk_overlap_tokens": 400,
+        self.assertEqual(requests[1].url.params["pageToken"], "page-2")
+        self.assertEqual(requests[8].url.params["force"].casefold(), "true")
+        upload_config = json.loads(requests[3].content)
+        metadata = {item["key"]: item["string_value"] for item in upload_config["customMetadata"]}
+        self.assertEqual(metadata["article_url"], edited.url)
+        self.assertEqual(metadata["article_id"], edited.id)
+        self.assertEqual(metadata["content_sha256"], sha256(edited.markdown.encode()).hexdigest())
+        self.assertEqual(upload_config["displayName"], "2-sample.md")
+        self.assertEqual(upload_config["mimeType"], "text/plain")
+        self.assertEqual(upload_config["chunkingConfig"]["white_space_config"], {
+            "max_tokens_per_chunk": 200,
+            "max_overlap_tokens": 20,
         })
+        self.assertEqual(requests[4].content, edited.markdown.encode("utf-8"))
 
     def test_keeps_old_version_on_index_failure(self):
         old = make_article("1")
         edited = make_article("1", "Changed article")
         client, _ = self.connect(
-            ("GET", STORE_PATH, stored_page(stored_article(old, "old"))),
-            ("POST", "/v1/files", uploaded_file("replacement")),
-            ("POST", STORE_PATH, stored_article(edited, "replacement", "failed")),
+            ("GET", DOCUMENTS, {"documents": [stored_article(old, "old")]}),
+            *upload_replies({"response": {"documentName": "replacement"}}),
+            ("GET", f"{DOCUMENTS}/replacement", stored_article(edited, "replacement", "STATE_FAILED")),
         )
 
-        with self.assertRaisesRegex(RuntimeError, "Indexing article 1 failed: Invalid file"):
-            sync_articles(client, "vs_test", [edited])
+        with self.assertRaisesRegex(RuntimeError, "Indexing article 1 failed"):
+            sync_articles(client, STORE_NAME, [edited])
 
-    def test_resumes_matching_pending_file_without_uploading_again(self):
+    def test_resumes_matching_pending_document_without_uploading_again(self):
         old = make_article("1")
         edited = make_article("1", "Changed article")
         client, _ = self.connect(
-            (
-                "GET",
-                STORE_PATH,
-                stored_page(stored_article(old, "old"), stored_article(edited, "pending", "in_progress")),
-            ),
-            ("GET", f"{STORE_PATH}/pending", stored_article(edited, "pending")),
-            ("DELETE", f"{STORE_PATH}/old", {"id": "old", "object": "vector_store.file.deleted", "deleted": True}),
+            ("GET", DOCUMENTS, {"documents": [
+                stored_article(old, "old"),
+                stored_article(edited, "pending", "STATE_PENDING"),
+            ]}),
+            ("GET", f"{DOCUMENTS}/pending", stored_article(edited, "pending")),
+            ("DELETE", f"{DOCUMENTS}/old", {}),
         )
 
-        self.assertEqual(sync_articles(client, "vs_test", [edited]), SyncResult(0, 1, 0, 1, 1))
+        self.assertEqual(sync_articles(client, STORE_NAME, [edited]), SyncResult(0, 1, 0, 1, 1))
